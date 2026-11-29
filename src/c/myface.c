@@ -425,10 +425,25 @@ enum {
  */
 #define MIN_SEG_T         6  /* thinnest the digit segments may get          */
 
-/* ---- Persistent storage key ---- */
+/* ---- Persistent storage keys ---- */
 #define SETTINGS_KEY      5  /* change only if existing fields are reordered
                                 or removed; new fields go at the end of the
                                 struct (see settings_load)                   */
+#define PHONE_CACHE_KEY   6  /* last phone battery reading and its time      */
+
+/*
+ * ---- Cached phone battery reading ----
+ * Each phone battery reading is saved on the watch with the time it
+ * arrived. When the watchface opens again (e.g. after using an app), the
+ * saved reading is shown straight away instead of waiting for the phone to
+ * send a new one, as long as it is no older than PHONE_CACHE_MAX_AGE and
+ * the phone is connected. The fresh reading replaces it when it arrives.
+ */
+#define PHONE_CACHE_MAX_AGE  (60 * 60)  /* seconds (1 hour)                  */
+#define PHONE_CACHE_REFRESH  (10 * 60)  /* re-save an unchanged reading at
+                                           most this often, so a phone whose
+                                           level holds steady doesn't look
+                                           stale                             */
 
 /* ======================================================================
  * 2. SETTINGS
@@ -526,7 +541,9 @@ static bool s_bt_connected = true; /* is the phone connected?               */
 static int s_hour, s_min;          /* time to display (hour already 12/24h)  */
 static int s_battery = 100;        /* battery charge, 0-100                  */
 static int s_phone_battery = -1;   /* phone battery, 0-100, or -1 = unknown
-                                      (not yet received, or disconnected)    */
+                                      (not yet received, or disconnected).
+                                      Starts from the cached reading, see
+                                      PHONE_CACHE_MAX_AGE                   */
 
 /* Date pieces. They are kept separately so the vertical layout can draw
  * "Fri", "Nov" and "07" as distinct groups, and the horizontal layouts
@@ -1655,6 +1672,47 @@ static void vibrate(uint32_t *segments, uint32_t count) {
   vibes_enqueue_custom_pattern(pattern);
 }
 
+/* What is saved under PHONE_CACHE_KEY. */
+typedef struct {
+  int32_t level;   /* 0-100                                                  */
+  int32_t time;    /* when it arrived, from time()                           */
+} PhoneCache;
+
+/* Save a phone battery reading. To spare the watch's flash storage, a
+ * repeat of the saved level is only written again (to refresh its time)
+ * every PHONE_CACHE_REFRESH seconds. */
+static void phone_cache_save(int level) {
+  static int     s_saved      = -1;
+  static int32_t s_saved_time = 0;
+  const int32_t  now          = (int32_t)time(NULL);
+  if (level == s_saved && now - s_saved_time < PHONE_CACHE_REFRESH) {
+    return;
+  }
+  PhoneCache c = { .level = level, .time = now };
+  persist_write_data(PHONE_CACHE_KEY, &c, sizeof(c));
+  s_saved      = level;
+  s_saved_time = now;
+}
+
+/* Show the saved phone battery reading, if it is recent enough and the
+ * phone is connected (otherwise the bar stays hidden, as before). */
+static void phone_cache_load(void) {
+  if (!s_bt_connected || !persist_exists(PHONE_CACHE_KEY) ||
+      persist_get_size(PHONE_CACHE_KEY) != (int)sizeof(PhoneCache)) {
+    return;
+  }
+  PhoneCache c;
+  persist_read_data(PHONE_CACHE_KEY, &c, sizeof(c));
+
+  /* A negative age means the clock has gone backwards since (e.g. a time
+   * zone change); don't trust the reading then. */
+  const int32_t age = (int32_t)time(NULL) - c.time;
+  if (age >= 0 && age <= PHONE_CACHE_MAX_AGE &&
+      c.level >= 0 && c.level <= 100) {
+    s_phone_battery = (int)c.level;
+  }
+}
+
 /*
  * Ask the phone for its current battery level. The JS side also sends it
  * whenever the level changes, but those updates can be missed while the
@@ -1723,6 +1781,14 @@ static void unobstructed_change(AnimationProgress progress, void *context) {
 /* Called once a minute by the tick timer service. */
 static void tick_handler(struct tm *tick_time, TimeUnits units_changed) {
   update_time();
+
+  /* While connected, the phone sends every change in its battery level, so
+   * the reading we hold is current even if it hasn't changed for a while.
+   * Keep the saved copy's time fresh (phone_cache_save only actually writes
+   * every PHONE_CACHE_REFRESH seconds). */
+  if (s_bt_connected && s_phone_battery >= 0) {
+    phone_cache_save(s_phone_battery);
+  }
 }
 
 /* Called whenever the battery level or charging state changes. */
@@ -1760,6 +1826,9 @@ static void inbox_received(DictionaryIterator *iter, void *context) {
   if ((t = dict_find(iter, MESSAGE_KEY_PhoneBatteryLevel))) {
     int v = tuple_to_int(t);
     s_phone_battery = (v < 0) ? -1 : (v > 100) ? 100 : v;
+    if (s_phone_battery >= 0) {
+      phone_cache_save(s_phone_battery);
+    }
   }
 
   /* A battery-only message stops here, without touching storage. */
@@ -1876,6 +1945,10 @@ static void init(void) {
   /* Find out the current connection state without vibrating, then listen
    * for changes. */
   s_bt_connected = connection_service_peek_pebble_app_connection();
+
+  /* Show the last phone battery reading until the phone sends a new one. */
+  phone_cache_load();
+
   connection_service_subscribe((ConnectionHandlers) {
     .pebble_app_connection_handler = connection_handler,
   });
